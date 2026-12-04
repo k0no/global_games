@@ -7,6 +7,11 @@
   const TAU=Math.PI*2, halfWidth=84;
   let mode='garage', driver=0, points=[], road, center, hazards=[], scenery=[];
   let car, time=0, camera=0, ice=0, shove=0, animation=0, last=0;
+  const slickRecoverySeconds=1.6/3;
+  let hits=0;
+  const contacts=new Set();
+  const maxRailSlideSeconds=1;
+  let railContactStart=null;
   const keys=new Set(), touches=new Map(), tracks=[];
   const polar=(a,r)=>({x:Math.cos(a)*r,y:Math.sin(a)*r});
   const turnAngle=(a,b)=>Math.atan2(Math.sin(a-b),Math.cos(a-b));
@@ -47,16 +52,18 @@
     road.closePath();
     const a=Math.atan2(points[1].y-points[0].y,points[1].x-points[0].x);
     car={...points[0],a,course:a};camera=a;
-    time=ice=shove=0;tracks.length=0;
+    railContactStart=null;contacts.clear();hits=0;time=ice=shove=0;tracks.length=0;
   }
-  function distanceToRoad(){
+  function closestRoadSegment(){
+    let x=0,y=0;
     let nearest=Infinity;
     for(let i=0;i<points.length;i++){
       const p=points[i],q=points[(i+1)%points.length],dx=q.x-p.x,dy=q.y-p.y;
       const t=Math.max(0,Math.min(1,((car.x-p.x)*dx+(car.y-p.y)*dy)/(dx*dx+dy*dy)));
-      nearest=Math.min(nearest,(car.x-p.x-t*dx)**2+(car.y-p.y-t*dy)**2);
+      const squared=(car.x-p.x-t*dx)**2+(car.y-p.y-t*dy)**2;
+      if(squared<nearest){nearest=squared;x=p.x+t*dx;y=p.y+t*dy}
     }
-    return Math.sqrt(nearest);
+    return {x,y,distance:Math.sqrt(nearest)};
   }
   function clearInput(){keys.clear();touches.clear()}
   function showScreen(title,info,button,select){
@@ -66,6 +73,31 @@
   function end(reason){
     mode='over';clearInput();const score=Math.floor(time);saveBest(score,'race');
     showScreen('Заезд окончен',reason+' Очки: '+score+'. Рекорд: '+Math.max(score,scores().race??0)+'.','Ещё один заезд',true);
+  }
+  function hit(obstacle,nx,ny,depth){
+    // Correct only the overlap along the contact normal.
+    car.x+=nx*depth;
+    car.y+=ny*depth;
+    if(!contacts.has(obstacle)){
+      contacts.add(obstacle);
+      hits++;
+      if(hits===2){
+        end(obstacle==='rail'?'Второй удар — об ограждение.':'Второй удар — о ледяную скалу.');
+        return;
+      }
+    }
+    const vx=Math.cos(car.course),vy=Math.sin(car.course);
+    const incoming=vx*nx+vy*ny;
+    if(incoming<0){
+      if(obstacle==='rail'){
+        const side=(-ny*vx+nx*vy)>=0?1:-1;
+        car.course=Math.atan2(side*nx,-side*ny);
+      }else{
+        car.course=Math.atan2(vy-2*incoming*ny,vx-2*incoming*nx);
+      }
+      car.a=car.course;
+    }
+    shove=0;
   }
   function step(dt){
     const left=keys.has('ArrowLeft')||[...touches.values()].includes(-1);
@@ -77,14 +109,36 @@
     car.x+=(Math.cos(car.course)*speed-Math.sin(car.course)*shove)*dt;
     car.y+=(Math.sin(car.course)*speed+Math.cos(car.course)*shove)*dt;
     shove*=Math.exp(-dt*3.7);camera+=turnAngle(car.course,camera)*(1-Math.exp(-dt*4));
-    if(distanceToRoad()>halfWidth-12){end('Удар об ограждение.');return}
+    const segment=closestRoadSegment();
+    const railLimit=halfWidth-12;
+    if(segment.distance>railLimit){
+      hit('rail',(segment.x-car.x)/segment.distance,(segment.y-car.y)/segment.distance,segment.distance-railLimit);
+      if(mode==='over')return;
+      railContactStart??=time;
+    }else if(segment.distance<railLimit-3){
+      contacts.delete('rail');
+      railContactStart=null;
+    }
+    if(railContactStart!==null&&time>railContactStart+maxRailSlideSeconds){
+      end('Машина скользила вдоль ограждения больше одной секунды.');
+      return;
+    }
     for(const h of hazards){
       const dx=car.x-h.x,dy=car.y-h.y;
       if(h.kind==='slick'){
         const u=dx*Math.cos(h.angle)+dy*Math.sin(h.angle),v=-dx*Math.sin(h.angle)+dy*Math.cos(h.angle);
-        if((u/38)**2+(v/22)**2<1)ice=1.6;
-      }else if(dx*dx+dy*dy<(h.kind==='rock'?25:27)**2&&time>=h.cooldown){
-        if(h.kind==='rock'){end('Столкновение с ледяной скалой.');return}
+        if((u/38)**2+(v/22)**2<1)ice=slickRecoverySeconds;
+      }else if(h.kind==='rock'){
+        const distance=Math.hypot(dx,dy);
+        if(distance<25){
+          const nx=distance?dx/distance:-Math.cos(car.course);
+          const ny=distance?dy/distance:-Math.sin(car.course);
+          hit(h,nx,ny,25-distance);
+          if(mode==='over')return;
+        }else if(distance>28){
+          contacts.delete(h);
+        }
+      }else if(dx*dx+dy*dy<27**2&&time>=h.cooldown){
         shove=(-dx*Math.sin(car.course)+dy*Math.cos(car.course)>=0?1:-1)*150;
         h.cooldown=time+1.3;
       }
@@ -211,7 +265,7 @@
       ctx.fillRect(-11,9,2,6);ctx.fillRect(9,9,2,6);ctx.restore();
     }
     hazards.forEach(paintHazard);paintCar();ctx.restore();
-    $('racePoints').textContent=Math.floor(time)+' ★';
+    $('racePoints').textContent=Math.floor(time)+' ★ · Удары '+hits+'/2';
   }
   function frame(now){
     if(mode!=='running')return;
@@ -227,7 +281,7 @@
   function pause(){if(mode==='running'){mode='paused';cancelAnimationFrame(animation);clearInput();showScreen('Пауза','Продолжите заезд с того же места.','Продолжить',false)}}
   $('racePlay').onclick=()=>{
     mode='garage';hud.hidden=true;
-    showScreen('Гонки на льду','Рулите стрелками ← → или кнопками на экране. Лужа усиливает занос, сугроб отбрасывает вбок. Удар о скалу или ограждение завершает заезд.','На трассу',true);
+    showScreen('Гонки на льду','Рулите стрелками ← → или кнопками на экране. Лужа усиливает занос, сугроб отбрасывает вбок. При касании борта машина скользит вдоль него, от скалы — отскакивает. Заезд заканчивается после второго удара или если скользить вдоль борта дольше одной секунды.','На трассу',true);
     dialog.showModal();
   };
   $('raceStart').onclick=start;$('raceExit').onclick=()=>dialog.close();
